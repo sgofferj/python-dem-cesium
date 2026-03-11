@@ -1,0 +1,48 @@
+[tool.poetry]
+name = "python-dem-cesium"
+version = "0.1.0"
+description = "Python tool for processing DEM data for Cesium"
+authors = ["Stefan Gofferje <stefan@gofferje.net>"]
+readme = "README.md"
+packages = [{include = "python_dem_cesium", from = "src"}]
+
+[tool.poetry.dependencies]
+python = "^3.10"
+gdal = "3.8.4"
+quantized-mesh-encoder = "^0.4.0"
+numpy = "*"
+
+[tool.poetry.group.dev.dependencies]
+black = "^26.1.0"
+mypy = "^1.19.1"
+pylint = "^4.0.4"
+pre-commit = "^4.5.1"
+
+[build-system]
+requires = ["poetry-core"]
+build-backend = "poetry.core.masonry.api"
+
+[tool.black]
+line-length = 100
+target-version = ['py310']
+include = '\.pyi?$'
+
+[tool.mypy]
+python_version = "3.10"
+strict = true
+warn_return_any = true
+warn_unused_configs = true
+disallow_untyped_defs = true
+disallow_any_generics = true
+check_untyped_defs = true
+no_implicit_reexport = true
+disallow_untyped_decorators = true
+
+[tool.pylint.messages_control]
+# No disables for maximum strictness
+
+[tool.pylint.format]
+max-line-length = 100
+
+[tool.pylint.master]
+fail-under = 10.0
