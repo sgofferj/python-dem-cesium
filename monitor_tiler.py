@@ -9,126 +9,202 @@
 import re
 import sys
 import time
-from collections import deque
+import os
 
 # ANSI Colors
 RED = "\033[91m"
 GREEN = "\033[92m"
 CYAN = "\033[96m"
 YELLOW = "\033[93m"
+BLUE = "\033[94m"  # Bright blue
+WHITE = "\033[97m"
 RESET = "\033[0m"
 BOLD = "\033[1m"
 
+# Configuration
+NUM_SLOTS = 8
+COL_WIDTH = 15
+
 
 def monitor_log(log_path):
-    # Regex patterns
     proc_re = re.compile(r"Worker\[(\d+)\]: Processing tile (\d+/\d+/\d+)")
-    fin_re = re.compile(r"Worker\[(\d+)\]: Finished tile (\d+/\d+/\d+)")
+    fin_re = re.compile(r"Worker\[(\d+)\]: Finished tile (\d+/\d+/\d+)(.*)")
+    pad_re = re.compile(r"Worker\[(\d+)\]: Padding tile (\d+/\d+/\d+)(.*)")
     init_re = re.compile(r"Worker\[(\d+)\]: Initializing GDAL")
+    reverify_re = re.compile(r"Worker\[(\d+)\]: Found flat tile (\d+/\d+/\d+) - Re-verifying")
 
-    workers = (
-        {}
-    )  # pid -> { "current": tile, "history": [tiles], "last_seen": timestamp, "status": "active|init|idle" }
+    # slot_id -> {"pid": str, "current": str, "done": [], "status": str, "is_repair": bool}
+    slots = {
+        i: {"pid": None, "current": None, "done": [], "status": "idle", "is_repair": False}
+        for i in range(NUM_SLOTS)
+    }
+    pid_to_slot = {}
+    total_done = 0
+
+    if os.path.exists(log_path):
+        file_pos = os.path.getsize(log_path)
+        # Scan the last 100,000 bytes to ensure we catch current PIDs and repair flags
+        with open(log_path, "r") as f:
+            if file_pos > 100000:
+                f.seek(file_pos - 100000)
+            lines = f.readlines()
+            for line in lines:
+                # Catch repair intent in history scan
+                m = reverify_re.search(line)
+                if m:
+                    pid = m.group(1)
+                    if pid in pid_to_slot:
+                        slots[pid_to_slot[pid]]["is_repair"] = True
+                    continue
+
+                m = proc_re.search(line) or fin_re.search(line) or init_re.search(line)
+                if m:
+                    pid = m.group(1)
+                    if pid not in pid_to_slot:
+                        for i in range(NUM_SLOTS):
+                            if slots[i]["pid"] is None:
+                                pid_to_slot[pid] = i
+                                slots[i]["pid"] = pid
+                                break
+            # Reset file_pos to the START of this 100k block so the main loop processes them
+            if file_pos > 100000:
+                file_pos = file_pos - 100000
+            else:
+                file_pos = 0
+    else:
+        file_pos = 0
 
     try:
         while True:
-            try:
-                with open(log_path, "r") as f:
-                    lines = f.readlines()
-            except FileNotFoundError:
+            if not os.path.exists(log_path):
                 print(f"Waiting for {log_path}...")
                 time.sleep(2)
                 continue
 
-            # Process all lines to build current state
-            # Note: We rebuild state every refresh to handle the file being truncated or overwritten
-            current_workers = {}
+            curr_size = os.path.getsize(log_path)
+            if curr_size < file_pos:
+                file_pos = 0
+
+            with open(log_path, "r") as f:
+                f.seek(file_pos)
+                lines = f.readlines()
+                file_pos = f.tell()
 
             for line in lines:
-                # Handle Initialization (Respawn)
+                # Catch repair intent
+                m = reverify_re.search(line)
+                if m:
+                    pid = m.group(1)
+                    if pid in pid_to_slot:
+                        slots[pid_to_slot[pid]]["is_repair"] = True
+                    continue
+
                 m = init_re.search(line)
                 if m:
                     pid = m.group(1)
-                    current_workers[pid] = {
-                        "current": None,
-                        "done": set(),
-                        "status": "initializing",
-                    }
+                    if pid not in pid_to_slot:
+                        for i in range(NUM_SLOTS):
+                            if slots[i]["status"] == "idle" or slots[i]["pid"] is None:
+                                old_pid = slots[i]["pid"]
+                                if old_pid in pid_to_slot:
+                                    del pid_to_slot[old_pid]
+                                pid_to_slot[pid] = i
+                                slots[i]["pid"] = pid
+                                slots[i]["status"] = "booting"
+                                slots[i]["current"] = None
+                                slots[i]["done"] = []
+                                slots[i]["is_repair"] = False
+                                break
                     continue
 
-                # Handle Processing
                 m = proc_re.search(line)
                 if m:
-                    pid = m.group(1)
-                    tile = m.group(2)
-                    if pid not in current_workers:
-                        current_workers[pid] = {"current": None, "done": set(), "status": "active"}
-                    current_workers[pid]["current"] = tile
-                    current_workers[pid]["status"] = "working"
+                    pid, tile = m.group(1), m.group(2)
+                    if pid not in pid_to_slot:
+                        for i in range(NUM_SLOTS):
+                            if slots[i]["pid"] is None:
+                                pid_to_slot[pid] = i
+                                slots[i]["pid"] = pid
+                                break
+                    if pid in pid_to_slot:
+                        idx = pid_to_slot[pid]
+                        slots[idx]["current"] = tile
+                        slots[idx]["status"] = "working"
                     continue
 
-                # Handle Finished
-                m = fin_re.search(line)
+                m = fin_re.search(line) or pad_re.search(line)
                 if m:
-                    pid = m.group(1)
-                    tile = m.group(2)
-                    if pid in current_workers:
-                        current_workers[pid]["done"].add(tile)
-                        if current_workers[pid]["current"] == tile:
-                            current_workers[pid]["current"] = None
-                            current_workers[pid]["status"] = "idle"
+                    pid, tile, suffix = m.group(1), m.group(2), m.group(3)
+                    total_done += 1
+                    if pid in pid_to_slot:
+                        idx = pid_to_slot[pid]
+                        slots[idx]["status"] = "idle"
+                        slots[idx]["current"] = None
+                        label = tile
+                        if "Padding" in line:
+                            label = f"P:{tile}"
+                        elif "Skipped" in suffix:
+                            label = f"S:{tile}"
+                        elif "No data" in suffix or "[0.0, 0.0]" in suffix:
+                            label = f"E:{tile}"
+                        slots[idx]["done"].append(label)
+                        if len(slots[idx]["done"]) > 10:
+                            slots[idx]["done"].pop(0)
+                        slots[idx]["is_repair"] = False
 
-            # Render Table
-            sys.stdout.write("\033[H\033[J")  # Clear screen
-            print(f"{BOLD}{CYAN}=== Cesium Tiler Monitor ==={RESET}")
-            print(f"Log: {log_path} | Workers: {len(current_workers)}")
-            print("-" * (len(current_workers) * 15 + 1))
+            # --- Render ---
+            sys.stdout.write("\033[H\033[J")
+            print(f"{BOLD}{CYAN}=== Cesium Tiler Mission Control (Surgical Repair Mode) ==={RESET}")
+            print(f"Log: {log_path} | Workers: {NUM_SLOTS}")
+            print(
+                f"Legend: {RED}WORKING (NEW){RESET} | {BOLD}{BLUE}WORKING (REPAIR){RESET} | {GREEN}S: Skip{RESET} | {GREEN}E: Empty{RESET} | {GREEN}P: Padding{RESET}"
+            )
 
-            # Header
+            cell_width = COL_WIDTH + 2
+            line_width = NUM_SLOTS * (cell_width + 1) + 1
+            print("-" * line_width)
+
             header = "|"
-            pids = sorted(current_workers.keys(), key=int)
-            for pid in pids:
-                header += f" PID {pid: <8} |"
+            for i in range(NUM_SLOTS):
+                pid = slots[i]["pid"] or "----"
+                text = f"S{i+1}({pid})"
+                header += f" {WHITE}{BOLD}{text: ^{COL_WIDTH}}{RESET} |"
             print(header)
-            print("-" * (len(current_workers) * 15 + 1))
+            print("-" * line_width)
 
-            # Current Task Row
             row = "|"
-            for pid in pids:
-                w = current_workers[pid]
-                if w["status"] == "working":
-                    row += f" {RED}{w['current']: <12}{RESET} |"
-                elif w["status"] == "initializing":
-                    row += f" {YELLOW}{'STARTING...': <12}{RESET} |"
+            for i in range(NUM_SLOTS):
+                s = slots[i]
+                if s["status"] == "working":
+                    color = f"{BOLD}{BLUE}" if s["is_repair"] else RED
+                    row += f" {color}{s['current']: <{COL_WIDTH}}{RESET} |"
+                elif s["status"] == "booting":
+                    row += f" {YELLOW}{'BOOTING...': <{COL_WIDTH}}{RESET} |"
                 else:
-                    row += f" {GREEN}{'IDLE': <12}{RESET} |"
+                    row += f" {GREEN}{'READY': <{COL_WIDTH}}{RESET} |"
             print(row)
 
-            # History Rows (Last 10 finished tiles)
-            for i in range(10):
+            for j in range(10):
                 row = "|"
                 has_data = False
-                for pid in pids:
-                    done_list = sorted(list(current_workers[pid]["done"]))
-                    if len(done_list) > i:
-                        tile = done_list[-(i + 1)]
-                        row += f" {GREEN}{tile: <12}{RESET} |"
+                for i in range(NUM_SLOTS):
+                    done_list = slots[i]["done"]
+                    if len(done_list) > j:
+                        tile = done_list[-(j + 1)]
+                        row += f" {GREEN}{tile: <{COL_WIDTH}}{RESET} |"
                         has_data = True
                     else:
-                        row += " " * 13 + " |"
+                        row += " " * (cell_width) + "|"
                 if has_data:
                     print(row)
                 else:
                     break
-
-            print("-" * (len(current_workers) * 15 + 1))
-            print(f"Total tiles processed: {sum(len(w['done']) for w in current_workers.values())}")
-
+            print("-" * line_width)
             sys.stdout.flush()
-            time.sleep(2)
+            time.sleep(1)
 
     except KeyboardInterrupt:
-        print("\nExiting monitor.")
+        print("\nExiting.")
 
 
 if __name__ == "__main__":

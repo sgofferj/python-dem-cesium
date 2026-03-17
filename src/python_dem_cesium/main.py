@@ -7,7 +7,8 @@
 # You may obtain a copy of the License at https://www.gnu.org/licenses/gpl-3.0.en.html
 
 """
-Pure Python terrain tiler for Cesium - Final Robust Architecture.
+Pure Python terrain tiler for Cesium - Pure Geometry Edition.
+Hybrid Edition: Low-res overview for Z0-8, Surgical VRT for Z9+.
 """
 
 import os
@@ -18,7 +19,7 @@ import argparse
 import io
 import multiprocessing
 import gzip
-from typing import Tuple, Iterator, Dict, List, Optional, Any
+from typing import Tuple, Iterator, Optional
 from functools import lru_cache
 import numpy as np
 from osgeo import gdal, osr  # type: ignore
@@ -26,8 +27,13 @@ from quantized_mesh_encoder import encode  # type: ignore
 
 
 # Configure logging
-class FlushHandler(logging.StreamHandler):
-    def emit(self, record):
+class FlushHandler(logging.StreamHandler):  # type: ignore
+    """Custom logging handler that flushes after every emit."""
+
+    # pylint: disable=too-few-public-methods
+
+    def emit(self, record: logging.LogRecord) -> None:
+        """Emit a record and flush the stream."""
         super().emit(record)
         self.flush()
 
@@ -40,43 +46,30 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 TILE_SIZE = 65
+NODATA_VALUE = -9999.0
+MIN_PROC_ZOOM = 9  # Switch point between Overview and VRT
+OVERVIEW_RES_METERS = 100  # Meters per pixel for the overview TIFF
 
 # Globals for worker processes
 _DS_NATIVE: Optional[gdal.Dataset] = None
+_DS_OVERVIEW: Optional[gdal.Dataset] = None
 _DATASET_EXTENT: Optional[Tuple[float, float, float, float]] = None
 _SRC_SRS_WKT: Optional[str] = None
 
 
 @lru_cache(maxsize=1)
 def get_indices(h: int, w: int) -> np.ndarray:
-    """Precompute and cache mesh indices."""
+    """Precompute and cache mesh indices for CCW winding order."""
     i = np.arange(h - 1)
     j = np.arange(w - 1)
     ii, jj = np.meshgrid(i, j, indexing="ij")
-    v0 = ii * w + jj
-    v1 = v0 + 1
-    v2 = (ii + 1) * w + jj
-    v3 = (ii + 1) * w + (jj + 1)
+    v0 = ii * w + jj  # TL
+    v1 = v0 + 1  # TR
+    v2 = (ii + 1) * w + jj  # BL
+    v3 = (ii + 1) * w + (jj + 1)  # BR
     tri1 = np.stack([v0, v2, v1], axis=-1)
     tri2 = np.stack([v1, v2, v3], axis=-1)
     return np.concatenate([tri1.reshape(-1, 3), tri2.reshape(-1, 3)], axis=0).astype(np.uint32)
-
-
-def reorder_mesh(positions: np.ndarray, indices: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
-    """Reorder vertices for ATAK compliance."""
-    new_indices = np.empty_like(indices)
-    new_positions = np.empty_like(positions)
-    mapping: Dict[int, int] = {}
-    next_idx = 0
-    flat_indices = indices.ravel()
-    new_flat_indices = new_indices.ravel()
-    for i, old_idx in enumerate(flat_indices):
-        if old_idx not in mapping:
-            mapping[old_idx] = next_idx
-            new_positions[next_idx] = positions[old_idx]
-            next_idx += 1
-        new_flat_indices[i] = mapping[old_idx]
-    return new_positions[:next_idx], new_indices
 
 
 def get_tile_bounds(z: int, x: int, y: int) -> Tuple[float, float, float, float]:
@@ -92,21 +85,18 @@ def get_tile_bounds(z: int, x: int, y: int) -> Tuple[float, float, float, float]
     return min_lon, min_lat, max_lon, max_lat
 
 
-def get_intersecting_tiles(
-    extent: Tuple[float, float, float, float], z: int
-) -> Iterator[Tuple[int, int]]:
-    """Yield tiles that intersect the extent (min_lon, min_lat, max_lon, max_lat)."""
+def get_level_range(extent: Tuple[float, float, float, float], z: int) -> Tuple[int, int, int, int]:
+    """Calculate the rectangular tile range for a given level."""
     tiles_at_zoom_x = 2 ** (z + 1)
     tiles_at_zoom_y = 2**z
     res_x = 360.0 / tiles_at_zoom_x
     res_y = 180.0 / tiles_at_zoom_y
-    start_x = max(0, int(math.floor((extent[0] + 180.0) / res_x)))
-    end_x = min(tiles_at_zoom_x - 1, int(math.floor((extent[2] + 180.0) / res_x)))
-    start_y = max(0, int(math.floor((extent[1] + 90.0) / res_y)))
-    end_y = min(tiles_at_zoom_y - 1, int(math.floor((extent[3] + 90.0) / res_y)))
-    for tx in range(start_x, end_x + 1):
-        for ty in range(start_y, end_y + 1):
-            yield tx, ty
+    eps = 1e-9
+    start_x = max(0, int(math.floor((extent[0] + 180.0 + eps) / res_x)))
+    end_x = min(tiles_at_zoom_x - 1, int(math.floor((extent[2] + 180.0 - eps) / res_x)))
+    start_y = max(0, int(math.floor((extent[1] + 90.0 + eps) / res_y)))
+    end_y = min(tiles_at_zoom_y - 1, int(math.floor((extent[3] + 90.0 - eps) / res_y)))
+    return start_x, end_x, start_y, end_y
 
 
 def generate_grid_mesh(
@@ -127,170 +117,127 @@ def generate_grid_mesh(
 
 
 def worker_init(
-    native_vrt_xml: bytes,
+    native_vrt_path: str,
+    overview_tif_path: str,
     src_srs_wkt: str,
     cache_size: str,
     extent: Tuple[float, float, float, float],
 ) -> None:
-    """Initialize worker by opening the native mosaic VRT from XML."""
-    global _DS_NATIVE, _DATASET_EXTENT, _SRC_SRS_WKT
+    """Initialize worker process by opening data sources."""
+    # pylint: disable=global-statement
+    global _DS_NATIVE, _DS_OVERVIEW, _DATASET_EXTENT, _SRC_SRS_WKT
     worker_pid = multiprocessing.current_process().pid
-    logger.info("Worker[%d]: Initializing GDAL with cache %sMB", worker_pid, cache_size)
+    logger.info("Worker[%d]: Initializing GDAL", worker_pid)
     gdal.UseExceptions()
     gdal.SetConfigOption("GDAL_CACHEMAX", cache_size)
     gdal.SetConfigOption("VRT_SHARED_SOURCE", "0")
+    gdal.SetConfigOption("GDAL_VRT_MAX_SUBDATASETS", "15000")
 
-    vrt_mem_path = f"/vsimem/native_mosaic_{worker_pid}.vrt"
-    gdal.FileFromMemBuffer(vrt_mem_path, native_vrt_xml)
-    _DS_NATIVE = gdal.Open(vrt_mem_path)
+    _DS_NATIVE = gdal.Open(native_vrt_path)
+    if os.path.exists(overview_tif_path):
+        _DS_OVERVIEW = gdal.Open(overview_tif_path)
     _SRC_SRS_WKT = src_srs_wkt
     _DATASET_EXTENT = extent
 
 
-def worker_task(args: Tuple[int, int, int, str, bool]) -> Tuple[bool, int, int, int]:
-    """Worker task to process a single tile."""
+def worker_task(args: Tuple[int, int, int, str, bool]) -> bool:
+    """Worker task wrapper."""
     z, x, y, dest_dir, skip_existing = args
-    worker_pid = multiprocessing.current_process().pid
+    output_path = os.path.join(dest_dir, str(z), str(x), f"{y}.terrain")
+    if skip_existing and os.path.exists(output_path):
+        logger.info("Worker[%d]: Finished tile %d/%d/%d (Skipped)", os.getpid(), z, x, y)
+        return True
 
-    if skip_existing:
-        output_path = os.path.join(dest_dir, str(z), str(x), f"{y}.terrain")
-        if os.path.exists(output_path):
-            logger.info(
-                "Worker[%d]: Finished tile %d/%d/%d (Skipped - Existing)", worker_pid, z, x, y
-            )
-            return True, z, x, y
-
-    logger.info("Worker[%d]: Processing tile %d/%d/%d", worker_pid, z, x, y)
     try:
-        res = process_tile(z, x, y, dest_dir)
-        if not res:
-            logger.info("Worker[%d]: Finished tile %d/%d/%d (No data)", worker_pid, z, x, y)
-        return res, z, x, y
-    except Exception as e:
-        logger.error("Worker[%d]: Tile %d/%d/%d failed: %s", worker_pid, z, x, y, e, exc_info=True)
-        return False, z, x, y
+        return process_tile(z, x, y, dest_dir)
+    except Exception as e:  # pylint: disable=broad-exception-caught
+        logger.error("Worker[%d] error on %d/%d/%d: %s", os.getpid(), z, x, y, e, exc_info=True)
+        return False
 
 
 def process_tile(z: int, x: int, y: int, dest_dir: str) -> bool:
-    """Read DEM data and encode it as a quantized-mesh terrain terrain tile."""
+    """Extract, clean, and encode a single terrain tile."""
+    # pylint: disable=too-many-locals
     if _DS_NATIVE is None or _DATASET_EXTENT is None:
         return False
 
+    worker_pid = os.getpid()
+    logger.info("Worker[%d]: Processing tile %d/%d/%d", worker_pid, z, x, y)
     bounds = get_tile_bounds(z, x, y)
-    worker_pid = multiprocessing.current_process().pid
 
-    # Step 1: Intersection check
-    inter_min_lon = max(bounds[0], _DATASET_EXTENT[0])
-    inter_min_lat = max(bounds[1], _DATASET_EXTENT[1])
-    inter_max_lon = min(bounds[2], _DATASET_EXTENT[2])
-    inter_max_lat = min(bounds[3], _DATASET_EXTENT[3])
+    # Check intersection
+    tile_intersects = not (
+        bounds[0] > _DATASET_EXTENT[2]
+        or bounds[2] < _DATASET_EXTENT[0]
+        or bounds[1] > _DATASET_EXTENT[3]
+        or bounds[3] < _DATASET_EXTENT[1]
+    )
 
-    if inter_min_lon >= inter_max_lon or inter_min_lat >= inter_max_lat:
-        if z == 0:
-            data = np.zeros((TILE_SIZE, TILE_SIZE), dtype=np.float32)
-            nodata = -9999
-        else:
-            return False
+    if not tile_intersects:
+        data = np.zeros((TILE_SIZE, TILE_SIZE), dtype=np.float32)
+        d_min, d_max = 0.0, 0.0
+        is_padding = True
     else:
+        is_padding = False
         try:
-            # Step 2: The SRS Bridge
-            # We use Warp to jump from Native (meters) to Degrees (4326)
-            # Use Bilinear for the Warp step to avoid the 778GB Average accumulation buffer OOM
+            # HYBRID LOGIC:
+            # Use Overview TIFF for Z < 9 (fast, constant RAM)
+            # Use Native VRT for Z >= 9 (surgical, only opens few files)
+            source_ds = _DS_OVERVIEW if (z < MIN_PROC_ZOOM and _DS_OVERVIEW) else _DS_NATIVE
+            source_srs = "EPSG:4326" if (z < MIN_PROC_ZOOM and _DS_OVERVIEW) else _SRC_SRS_WKT
 
-            if z < 8:
-                # Tiered approach for low zoom levels to capture peaks
-                # Warp only the intersection area to a 1024px buffer
-                mid_ds = gdal.Warp(
-                    "",
-                    _DS_NATIVE,
-                    format="MEM",
-                    outputBounds=[inter_min_lon, inter_min_lat, inter_max_lon, inter_max_lat],
-                    width=1024,
-                    height=1024,
-                    srcSRS=_SRC_SRS_WKT,
-                    dstSRS="EPSG:4326",
-                    resampleAlg=gdal.GRA_Bilinear,
-                )
-                if mid_ds:
-                    # Translate to final size with Average resampler to catch peaks
-                    out_ds = gdal.Translate(
-                        "",
-                        mid_ds,
-                        format="MEM",
-                        outputBounds=[bounds[0], bounds[1], bounds[2], bounds[3]],
-                        width=TILE_SIZE,
-                        height=TILE_SIZE,
-                        resampleAlg=gdal.GRA_Average,
-                    )
-                    del mid_ds
-                else:
-                    out_ds = None
-            else:
-                # Direct Warp for high zoom levels
-                out_ds = gdal.Warp(
-                    "",
-                    _DS_NATIVE,
-                    format="MEM",
-                    outputBounds=[bounds[0], bounds[1], bounds[2], bounds[3]],
-                    width=TILE_SIZE,
-                    height=TILE_SIZE,
-                    srcSRS=_SRC_SRS_WKT,
-                    dstSRS="EPSG:4326",
-                    resampleAlg=gdal.GRA_Bilinear,
-                )
+            out_ds = gdal.Warp(
+                "",
+                source_ds,
+                format="MEM",
+                outputBounds=[bounds[0], bounds[1], bounds[2], bounds[3]],
+                width=TILE_SIZE,
+                height=TILE_SIZE,
+                srcSRS=source_srs,
+                dstSRS="EPSG:4326",
+                resampleAlg=gdal.GRA_Bilinear,
+                srcNodata=NODATA_VALUE,
+                dstNodata=NODATA_VALUE,
+            )
 
             if out_ds:
-                band = out_ds.GetRasterBand(1)
-                data = band.ReadAsArray()
-                nodata = band.GetNoDataValue()
-                del band
+                data = out_ds.ReadAsArray().astype(np.float32)
                 del out_ds
             else:
-                if z == 0:
-                    data = np.zeros((TILE_SIZE, TILE_SIZE), dtype=np.float32)
-                    nodata = -9999
-                else:
-                    return False
-        except Exception as e:
-            logger.debug("GDAL Error: %s", e)
-            if z == 0:
-                data = np.zeros((TILE_SIZE, TILE_SIZE), dtype=np.float32)
-                nodata = -9999
-            else:
-                return False
+                data = np.full((TILE_SIZE, TILE_SIZE), NODATA_VALUE, dtype=np.float32)
+        except Exception:  # pylint: disable=broad-exception-caught
+            data = np.full((TILE_SIZE, TILE_SIZE), NODATA_VALUE, dtype=np.float32)
 
-    if data is None or data.size == 0:
-        return False
+        data[~np.isfinite(data)] = NODATA_VALUE
+        valid_mask = data > (NODATA_VALUE + 1.0)
 
-    if nodata is None:
-        nodata = -9999
-    mask = (data > nodata).astype(np.uint8)
-    if np.max(mask) == 0:
-        if z == 0:
-            data = np.zeros((TILE_SIZE, TILE_SIZE), dtype=np.float32)
-            d_min, d_max = 0.0, 0.0
+        if np.any(valid_mask):
+            d_min = float(np.min(data[valid_mask]))
+            d_max = float(np.max(data[valid_mask]))
+            data[~valid_mask] = d_min
         else:
-            return False
-    else:
-        d_min, d_max = float(np.min(data[mask > 0])), float(np.max(data[mask > 0]))
+            d_min, d_max = 0.0, 0.0
+            data[:] = 0.0
 
-    data[mask == 0] = 0
-    data[~np.isfinite(data)] = 0
+    if not (math.isfinite(d_min) and math.isfinite(d_max)):
+        d_min, d_max = 0.0, 0.0
+        data[:] = 0.0
+
     positions, indices = generate_grid_mesh(bounds, data)
-    positions, indices = reorder_mesh(positions, indices)
+    buf = io.BytesIO()
+    encode(buf, positions, indices, bounds=bounds)
 
     terrain_dir = os.path.join(dest_dir, str(z), str(x))
     os.makedirs(terrain_dir, exist_ok=True)
     output_path = os.path.join(terrain_dir, f"{y}.terrain")
-
-    buf = io.BytesIO()
-    encode(buf, positions, indices, bounds=bounds)
     with open(output_path, "wb") as f:
         f.write(gzip.compress(buf.getvalue()))
 
+    msg_type = "Padding" if is_padding else "Finished"
     logger.info(
-        "Worker[%d]: Finished tile %d/%d/%d - Range: [%.1f, %.1f]",
+        "Worker[%d]: %s tile %d/%d/%d - Range: [%.1f, %.1f]",
         worker_pid,
+        msg_type,
         z,
         x,
         y,
@@ -300,15 +247,37 @@ def process_tile(z: int, x: int, y: int, dest_dir: str) -> bool:
     return True
 
 
-def get_args() -> argparse.Namespace:
+def task_generator(
+    max_zoom: int, extent: Tuple[float, float, float, float], dest_dir: str, skip_existing: bool
+) -> Iterator[Tuple[int, int, int, str, bool]]:
+    """Yield tasks to avoid loading everything into memory."""
+    for z in range(max_zoom + 1):
+        if z == 0:
+            sx, ex, sy, ey = 0, 1, 0, 0
+        else:
+            sx, ex, sy, ey = get_level_range(extent, z)
+
+        logger.info(
+            "Level %d: Planned %d tiles (X:%d-%d, Y:%d-%d)",
+            z,
+            (ex - sx + 1) * (ey - sy + 1),
+            sx,
+            ex,
+            sy,
+            ey,
+        )
+        for tx in range(sx, ex + 1):
+            for ty in range(sy, ey + 1):
+                yield (z, tx, ty, dest_dir, skip_existing)
+
+
+def main() -> None:
+    """Main entry point for the terrain tiler."""
+    # pylint: disable=too-many-locals, too-many-statements
     parser = argparse.ArgumentParser(description="Cesium Terrain Tiler")
     parser.add_argument("--source", default=os.environ.get("SOURCE_DIR", "/source"))
     parser.add_argument("--dest", default=os.environ.get("DEST_DIR", "/dest"))
-    parser.add_argument(
-        "--workers",
-        type=int,
-        default=int(os.environ.get("WORKERS", multiprocessing.cpu_count() // 2)),
-    )
+    parser.add_argument("--workers", type=int, default=int(os.environ.get("WORKERS", "4")))
     parser.add_argument("--max-zoom", type=int, default=int(os.environ.get("MAX_ZOOM", "14")))
     parser.add_argument("--cache-size", default=os.environ.get("CACHE_SIZE", "512"))
     parser.add_argument(
@@ -316,13 +285,9 @@ def get_args() -> argparse.Namespace:
         action="store_true",
         default=os.environ.get("SKIP_EXISTING", "false").lower() == "true",
     )
-    return parser.parse_args()
+    args = parser.parse_args()
 
-
-def main() -> None:
-    args = get_args()
     gdal.UseExceptions()
-
     if not os.path.exists(args.source):
         logger.error("Source directory %s does not exist", args.source)
         return
@@ -342,19 +307,42 @@ def main() -> None:
     src_srs_wkt = first_ds.GetProjection()
     src_srs = osr.SpatialReference()
     src_srs.ImportFromWkt(src_srs_wkt)
-    src_srs_name = f"{src_srs.GetAttrValue('AUTHORITY', 0)}:{src_srs.GetAttrValue('AUTHORITY', 1)}"
-    logger.info("Detected Source SRS: %s", src_srs_name)
 
-    # Master Mosaic VRT in native SRS
-    vrt_mem_path = "/vsimem/master_native.vrt"
-    gdal.BuildVRT(vrt_mem_path, tiff_files, outputSRS=src_srs_wkt)
-    master_ds = gdal.Open(vrt_mem_path)
+    # 1. Build Native VRT
+    native_vrt_path = os.path.join(args.dest, "native.vrt")
+    logger.info("Building Native VRT: %s", native_vrt_path)
+    gdal.BuildVRT(native_vrt_path, tiff_files, srcNodata=NODATA_VALUE, VRTNodata=NODATA_VALUE)
 
-    # Calculate WGS84 Extent via points
+    # 2. Build Low-Res Overview TIFF for Z0-8 (Mountain-friendly)
+    overview_tif_path = os.path.join(args.dest, "overview_lowres.tif")
+    if not os.path.exists(overview_tif_path):
+        logger.info("Building 100m Overview TIFF (for Z0-8 features)...")
+        # Approx 100m in degrees (1 deg ~ 111km)
+        overview_res_deg = OVERVIEW_RES_METERS / 111320.0
+        logger.info("Overview resolution: %.6f degrees", overview_res_deg)
+
+        # Use Average resampling to ensure high-res peaks aren't lost
+        gdal.Warp(
+            overview_tif_path,
+            native_vrt_path,
+            format="GTiff",
+            xRes=overview_res_deg,
+            yRes=overview_res_deg,
+            dstSRS="EPSG:4326",
+            srcSRS=src_srs_wkt,
+            resampleAlg=gdal.GRA_Average,
+            srcNodata=NODATA_VALUE,
+            dstNodata=NODATA_VALUE,
+            creationOptions=["COMPRESS=LZW", "TILED=YES", "BIGTIFF=IF_NEEDED"],
+        )
+
+    # 3. Calculate Extent in WGS84
     dst_srs = osr.SpatialReference()
     dst_srs.ImportFromEPSG(4326)
     dst_srs.SetAxisMappingStrategy(osr.OAMS_TRADITIONAL_GIS_ORDER)
     tx = osr.CoordinateTransformation(src_srs, dst_srs)
+
+    master_ds = gdal.Open(native_vrt_path)
     gt = master_ds.GetGeoTransform()
     x_min, y_max = gt[0], gt[3]
     x_max, y_min = gt[0] + master_ds.RasterXSize * gt[1], gt[3] + master_ds.RasterYSize * gt[5]
@@ -363,55 +351,30 @@ def main() -> None:
     extent = (ul[0], lr[1], lr[0], ul[1])
     logger.info("Dataset extent (WGS84): %s", extent)
 
-    # XML for workers
-    vsif = gdal.VSIFOpenL(vrt_mem_path, "rb")
-    gdal.VSIFSeekL(vsif, 0, 2)
-    vrt_size = gdal.VSIFTellL(vsif)
-    gdal.VSIFSeekL(vsif, 0, 0)
-    vrt_xml = gdal.VSIFReadL(1, vrt_size, vsif)
-    gdal.VSIFCloseL(vsif)
-
-    level_stats: Dict[int, List[int]] = {}
-    logger.info("Starting tiling with %d workers, Global Task Generator...", args.workers)
-
-    def all_tasks_generator() -> Iterator[Tuple[int, int, int, str, bool]]:
-        for z in range(args.max_zoom + 1):
-            if z == 0:
-                tile_iter = iter([(0, 0), (1, 0)])
-            else:
-                tile_iter = get_intersecting_tiles(extent, z)
-            for tx, ty in tile_iter:
-                yield (z, tx, ty, args.dest, args.skip_existing)
-
+    # 4. Multiprocessing Pool
     with multiprocessing.Pool(
         processes=args.workers,
         initializer=worker_init,
-        initargs=(vrt_xml, src_srs_wkt, args.cache_size, extent),
+        initargs=(native_vrt_path, overview_tif_path, src_srs_wkt, args.cache_size, extent),
         maxtasksperchild=50,
     ) as pool:
         processed = 0
-        for res, fz, fx, fy in pool.imap_unordered(worker_task, all_tasks_generator(), chunksize=1):
+        for _ in pool.imap_unordered(
+            worker_task,
+            task_generator(args.max_zoom, extent, args.dest, args.skip_existing),
+            chunksize=1,
+        ):
             processed += 1
-            if res:
-                if fz not in level_stats:
-                    level_stats[fz] = [fx, fx, fy, fy]
-                else:
-                    s = level_stats[fz]
-                    s[0], s[1] = min(s[0], fx), max(s[1], fx)
-                    s[2], s[3] = min(s[2], fy), max(s[3], fy)
             if processed % 1000 == 0:
-                logger.info("Processed %d tasks total...", processed)
+                logger.info("Processed %d tasks...", processed)
 
-    # layer.json
-    avail_list: List[List[Dict[str, int]]] = []
-    for fz in range(args.max_zoom + 1):
-        if fz in level_stats:
-            s = level_stats[fz]
-            avail_list.append(
-                [{"startX": int(s[0]), "endX": int(s[1]), "startY": int(s[2]), "endY": int(s[3])}]
-            )
-        else:
-            avail_list.append([])
+    # Finalize layer.json
+    avail_list = []
+    for z in range(args.max_zoom + 1):
+        sx, ex, sy, ey = (0, 1, 0, 0) if z == 0 else get_level_range(extent, z)
+        avail_list.append(
+            [{"startX": int(sx), "endX": int(ex), "startY": int(sy), "endY": int(ey)}]
+        )
 
     layer_info = {
         "format": "quantized-mesh-1.0",

@@ -6,9 +6,10 @@ This tool processes Digital Elevation Model (DEM) data (GeoTIFF) into Cesium's `
 
 ## Features
 
+- **Hybrid VRT Strategy:** Uses a generated 100m resolution Overview TIFF for low zooms (Z0-8) and a surgical VRT for high zooms (Z9+) to balance memory usage and detail.
 - **Memory-Efficient Parallelism:** Utilizes `multiprocessing.Pool` with `maxtasksperchild` to periodically restart workers and clear GDAL caches, preventing memory leaks on large datasets.
 - **Optimized VRT Handling:** Uses a pre-warped (EPSG:4326) VRT model to minimize re-projection overhead in worker processes.
-- **Level 0 Reliability:** Guarantees generation of root tiles `(0,0)` and `(1,0)` at Zoom 0 with a flat sea-level fallback, ensuring Cesium always has a valid entry point.
+- **Level 0 Reliability:** Guarantees generation of root tiles `(0,0)` and `(1,0)` at Zoom 0 with a flat sea-level fallback (or overview data), ensuring Cesium always has a valid entry point.
 - **Vectorized Mesh Generation:** Optimized vertex and index calculation using NumPy and `quantized-mesh-encoder`.
 - **Intelligent Resource Scaling:** Automatically detects system RAM and CPU count to set stable default worker and cache limits.
 ...
